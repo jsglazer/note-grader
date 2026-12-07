@@ -73,3 +73,14 @@ export function normalizePath(path: string): string {
 }
 export function addIcon(): void {}
 export function setTooltip(): void {}
+
+// Network, PDF and HTML helpers: tests replace these with vi.mock / vi.spyOn.
+export async function requestUrl(_request: any): Promise<any> {
+	throw new Error('requestUrl is not stubbed');
+}
+export async function loadPdfJs(): Promise<any> {
+	throw new Error('loadPdfJs is not stubbed');
+}
+export function htmlToMarkdown(html: string): string {
+	return html;
+}

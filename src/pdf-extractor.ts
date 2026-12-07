@@ -1,40 +1,66 @@
-import { exec } from 'child_process';
+import { execFile } from 'child_process';
 import { promises as fs } from 'fs';
+import { tmpdir } from 'os';
+import { isAbsolute, join, relative } from 'path';
 import type { NoteGraderSettings } from './settings';
 
-export class PDFExtractor {
-	constructor(private settings: NoteGraderSettings) {}
+const OCR_TIMEOUT_MS = 30 * 60 * 1000;
 
-	async extractText(pdfPath: string): Promise<string> {
+type ExtractorSettings = Pick<
+	NoteGraderSettings,
+	'pdfScriptPath' | 'useVenv' | 'venvPath' | 'useOcr'
+>;
+
+/** Runs the user's pdf_to_markdown.py on scanned PDFs. */
+export class PDFExtractor {
+	constructor(private settings: ExtractorSettings) {}
+
+	/**
+	 * The script writes its Markdown and images beside its input, so it gets a copy in a private
+	 * temp folder. That keeps Zotero's storage clean and bounds what is read and deleted here.
+	 */
+	async extractText(pdf: Uint8Array): Promise<string> {
 		if (!this.settings.pdfScriptPath) {
 			throw new Error(
-				'PDF extraction script path is not configured. Please set it in plugin settings.',
+				'PDF appears to be scanned (OCR required) but no extraction script is configured. Please set the PDF extraction script path in plugin settings.',
 			);
 		}
 
-		const python = this.settings.useVenv ? `${this.settings.venvPath}/bin/python3` : 'python3';
-
-		const ocrFlag = this.settings.useOcr ? '' : '--no-ocr';
-		const cmd = `"${python}" "${this.settings.pdfScriptPath}" "${pdfPath}" ${ocrFlag}`.trim();
-
-		const stdout = await this.runCommand(cmd);
-		const outputPath = this.parseOutputPath(stdout);
-
-		const raw = await fs.readFile(outputPath, 'utf8');
-		await fs.unlink(outputPath);
-
-		return this.stripImageLinks(raw);
+		// realpath: macOS's temp folder is a symlink, and the script prints the resolved path.
+		const dir = await fs.realpath(await fs.mkdtemp(join(tmpdir(), 'note-grader-')));
+		try {
+			const pdfPath = join(dir, 'source.pdf');
+			await fs.writeFile(pdfPath, pdf);
+			const outputPath = this.parseOutputPath(await this.runScript(pdfPath));
+			const markdown = await fs.readFile(await resolveInside(dir, outputPath), 'utf8');
+			return markdown.replace(/!\[.*?\]\(.*?\)/g, '').trim();
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
 	}
 
-	private runCommand(cmd: string): Promise<string> {
+	private runScript(pdfPath: string): Promise<string> {
+		const { useVenv, venvPath, pdfScriptPath, useOcr } = this.settings;
+		const python = useVenv ? join(venvPath, 'bin', 'python3') : 'python3';
+		const args = [pdfScriptPath, pdfPath];
+		if (!useOcr) args.push('--no-ocr');
+
 		return new Promise((resolve, reject) => {
-			exec(cmd, { maxBuffer: 50 * 1024 * 1024 }, (err, stdout, stderr) => {
-				if (err) {
-					reject(new Error(`PDF extraction failed: ${err.message}${stderr ? `\n${stderr}` : ''}`));
-					return;
-				}
-				resolve(stdout);
-			});
+			// execFile starts no shell, so paths are never interpreted as commands.
+			execFile(
+				python,
+				args,
+				{ maxBuffer: 50 * 1024 * 1024, timeout: OCR_TIMEOUT_MS },
+				(err, stdout, stderr) => {
+					if (err) {
+						reject(
+							new Error(`PDF extraction failed: ${err.message}${stderr ? `\n${stderr}` : ''}`),
+						);
+						return;
+					}
+					resolve(stdout);
+				},
+			);
 		});
 	}
 
@@ -47,8 +73,13 @@ export class PDFExtractor {
 		}
 		return match[1].trim();
 	}
+}
 
-	private stripImageLinks(text: string): string {
-		return text.replace(/!\[.*?\]\(.*?\)/g, '').trim();
+async function resolveInside(dir: string, path: string): Promise<string> {
+	const resolved = await fs.realpath(path);
+	const rel = relative(dir, resolved);
+	if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+		throw new Error(`PDF extraction script wrote outside its working folder: ${path}`);
 	}
+	return resolved;
 }

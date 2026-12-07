@@ -72,3 +72,16 @@
 .note-grader-dot-unchecked { background-color: var(--text-faint); }
 .note-grader-dot-valid     { background-color: var(--color-green); }
 .note-grader-dot-invalid   { background-color: var(--color-red); }
+
+.note-grader-textarea { width: 100%; }
+.note-grader-monospace { font-family: var(--font-monospace); }
+
+.note-grader-url-warning,
+.note-grader-source-error {
+  color: var(--text-error);
+  font-size: var(--font-ui-smaller);
+}
+
+/* Source prompt */
+.note-grader-source-reason { overflow-wrap: anywhere; }
+.note-grader-file-input { display: none; }

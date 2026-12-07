@@ -1,62 +1,85 @@
+import { requestUrl, type RequestUrlParam } from 'obsidian';
+import { isRecord } from './llm-prompts';
+import { withTimeout } from './with-timeout';
+
+const BBT_BASE = 'http://127.0.0.1:23119/better-bibtex';
+const HEADERS = { 'User-Agent': 'obsidian/note-grader', Accept: 'application/json' };
+
+interface ElectronLike {
+	shell?: { openExternal(uri: string): Promise<void> };
+}
+
+/** Where "open in Zotero" goes, or null for a note with no Zotero link. */
+export function zoteroSelectUri(note: { zoteroItemKey: string; itemKey: string }): string | null {
+	if (note.zoteroItemKey) {
+		return `zotero://select/library/items/${encodeURIComponent(note.zoteroItemKey)}`;
+	}
+	// Better BibTeX resolves citation keys, but only in this @-prefixed form.
+	if (note.itemKey) return `zotero://select/items/@${encodeURIComponent(note.itemKey)}`;
+	return null;
+}
+
 export class ZoteroService {
-	async openInZotero(zoteroItemKey: string): Promise<void> {
-		const uri = `zotero://select/library/items/${zoteroItemKey}`;
-		// eslint-disable-next-line @typescript-eslint/no-explicit-any
-		const electron = (window as any).require?.('electron');
+	async open(uri: string): Promise<void> {
+		const { require } = window as unknown as { require?: (id: string) => unknown };
+		const electron = require?.('electron') as ElectronLike | undefined;
 		if (electron?.shell) {
-			electron.shell.openExternal(uri);
+			await electron.shell.openExternal(uri);
 		} else {
 			window.open(uri, '_blank');
 		}
 	}
 
-	async getPDFPath(itemKey: string, libraryId: string): Promise<string> {
-		const base = 'http://127.0.0.1:23119/better-bibtex';
+	/** Path of the item's first PDF attachment, as Better BibTeX reports it. */
+	async getPDFPath(citekey: string, libraryId: string): Promise<string> {
+		await this.checkBBTRunning();
 
-		await this.checkBBTRunning(base);
+		// item.attachments(citekey, library?) returns [{ open, path, annotations? }].
+		const params: Array<string | number> = [citekey];
+		if (/^\d+$/.test(libraryId)) params.push(Number(libraryId));
 
-		const rpcPayload = {
-			jsonrpc: '2.0',
-			method: 'item.attachments',
-			params: [{ citekey: itemKey }],
-			id: 1,
-		};
-
-		const response = await fetch(`${base}/json-rpc`, {
+		const response = await this.request({
+			url: `${BBT_BASE}/json-rpc`,
 			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify(rpcPayload),
+			contentType: 'application/json',
+			body: JSON.stringify({ jsonrpc: '2.0', method: 'item.attachments', params, id: 1 }),
 		});
-
-		if (!response.ok) {
-			throw new Error(`BBT JSON-RPC error ${response.status}: ${response.statusText}`);
+		if (response.status >= 400) {
+			throw new Error(`Better BibTeX returned HTTP ${response.status}.`);
 		}
 
-		const data = await response.json();
-		if (data.error) {
-			throw new Error(`BBT returned error: ${JSON.stringify(data.error)}`);
+		const data: unknown = JSON.parse(response.text);
+		if (!isRecord(data)) throw new Error('Better BibTeX returned an unexpected response.');
+		if (data.error) throw new Error(`Better BibTeX returned error: ${JSON.stringify(data.error)}`);
+
+		const attachments: unknown[] = Array.isArray(data.result) ? data.result : [];
+		for (const attachment of attachments) {
+			const path = isRecord(attachment) ? attachment.path : undefined;
+			if (typeof path === 'string' && /\.pdf$/i.test(path)) return path;
 		}
-
-		const attachments: Array<{ path?: string; contentType?: string }> = data.result ?? [];
-		const pdf = attachments.find((a) => a.contentType === 'application/pdf' && a.path);
-
-		if (!pdf?.path) {
-			throw new Error(`No PDF attachment found for item key "${itemKey}" (library ${libraryId}).`);
-		}
-
-		return pdf.path;
+		throw new Error(`No PDF attachment found in Zotero for "${citekey}".`);
 	}
 
-	private async checkBBTRunning(base: string): Promise<void> {
+	private async checkBBTRunning(): Promise<void> {
+		let status = 0;
 		try {
-			const resp = await fetch(`${base}/cayw?probe=true`, {
-				signal: AbortSignal.timeout(3000),
-			});
-			if (!resp.ok) throw new Error();
+			status = (await this.request({ url: `${BBT_BASE}/cayw?probe=true` })).status;
 		} catch {
+			// Reported below.
+		}
+		if (status !== 200) {
 			throw new Error(
-				'Better BibTeX does not appear to be running. Please open Zotero with BBT installed to use PDF-assisted mode.',
+				'Better BibTeX does not appear to be running. Open Zotero with Better BibTeX installed to read the PDF from Zotero.',
 			);
 		}
+	}
+
+	// requestUrl, not fetch: Zotero's local server refuses browser-style cross-origin requests.
+	private request(params: RequestUrlParam) {
+		return withTimeout(
+			requestUrl({ ...params, headers: HEADERS, throw: false }),
+			10_000,
+			'Zotero did not respond.',
+		);
 	}
 }

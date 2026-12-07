@@ -1,9 +1,9 @@
 {
   "id": "note-grader",
   "name": "Note Grader",
-  "version": "1.0.6",
-  "minAppVersion": "1.0.0",
-  "description": "Grade your Zotero-synced research notes with any LLM and append AI analysis.",
+  "version": "1.0.7",
+  "minAppVersion": "1.4.0",
+  "description": "Grade your research notes with any LLM and append AI analysis.",
   "author": "Josh Glazer",
   "authorUrl": "https://github.com/jsglazer",
   "fundingUrl": "",

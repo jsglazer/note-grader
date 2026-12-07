@@ -1,60 +1,48 @@
 import type { NoteGraderSettings } from './settings';
-import type { ParsedNote } from './note-parser';
-import type { GradeResult, LLMAnalysis, CorrectionsResult } from './llm-service';
-import {
-	buildGradingPrompt,
-	buildAnalysisPrompt,
-	buildCorrectionsPrompt,
-	parseGradeResult,
-	parseAnalysis,
-	parseCorrections,
-} from './llm-prompts';
+import { BaseLLMService, postJson, type LLMReply, type LLMRequest } from './base-llm-service';
 
-export class OpenAIService {
-	constructor(private settings: NoteGraderSettings) {}
+interface OpenAIResponse {
+	choices?: Array<{ message?: { content?: string | null }; finish_reason?: string }>;
+}
 
-	async gradeNote(note: ParsedNote, pdfText?: string): Promise<GradeResult> {
-		const raw = await this.call(buildGradingPrompt(note, pdfText));
-		return parseGradeResult(raw);
+// These reject a request that asks for more output than they support.
+const OUTPUT_LIMITS: Record<string, number> = { 'gpt-4-turbo': 4096, 'gpt-3.5-turbo': 4096 };
+// Local servers often have small context windows that the output allowance counts against.
+const LOCAL_OUTPUT_LIMIT = 8192;
+const LOCAL_TIMEOUT_MS = 15 * 60 * 1000;
+
+export class OpenAIService extends BaseLLMService {
+	private isCompatible: boolean;
+
+	constructor(private settings: NoteGraderSettings) {
+		const isCompatible = settings.llmProvider === 'openai-compatible';
+		super(isCompatible ? 'Local LLM' : 'OpenAI');
+		this.isCompatible = isCompatible;
+		if (isCompatible) this.timeoutMs = LOCAL_TIMEOUT_MS;
 	}
 
-	async generateNotes(note: ParsedNote, pdfText?: string): Promise<LLMAnalysis> {
-		const raw = await this.call(buildAnalysisPrompt(note, pdfText));
-		return parseAnalysis(raw, note.sectionNames);
-	}
-
-	async generateCorrections(note: ParsedNote, pdfText?: string): Promise<CorrectionsResult> {
-		const raw = await this.call(buildCorrectionsPrompt(note, pdfText));
-		return parseCorrections(raw);
-	}
-
-	private async call(prompt: string): Promise<string> {
-		const isCompatible = this.settings.llmProvider === 'openai-compatible';
-		const baseUrl = isCompatible
-			? this.settings.openaiCompatibleBaseUrl.replace(/\/+$/, '')
+	protected async send({ prompt, maxTokens, signal }: LLMRequest): Promise<LLMReply> {
+		const s = this.settings;
+		const baseUrl = this.isCompatible
+			? s.openaiCompatibleBaseUrl.replace(/\/+$/, '')
 			: 'https://api.openai.com/v1';
-		const apiKey = isCompatible ? this.settings.openaiCompatibleApiKey : this.settings.openaiApiKey;
-		const model = isCompatible ? this.settings.openaiCompatibleModel : this.settings.openaiModel;
+		const apiKey = this.isCompatible ? s.openaiCompatibleApiKey : s.openaiApiKey;
+		const model = this.isCompatible ? s.openaiCompatibleModel : s.openaiModel;
+		const limit = this.isCompatible ? LOCAL_OUTPUT_LIMIT : (OUTPUT_LIMITS[model] ?? maxTokens);
 
-		const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-		if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
-
-		const response = await fetch(`${baseUrl}/chat/completions`, {
-			method: 'POST',
-			headers,
-			body: JSON.stringify({
+		const data = (await postJson(
+			this.label,
+			`${baseUrl}/chat/completions`,
+			apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
+			{
 				model,
-				messages: [{ role: 'user', content: prompt }],
-				max_tokens: 2048,
-			}),
-		});
+				messages: [{ role: 'user', content: prompt.context + prompt.instructions }],
+				max_tokens: Math.min(maxTokens, limit),
+			},
+			signal,
+		)) as OpenAIResponse | null;
 
-		if (!response.ok) {
-			const err = await response.text();
-			throw new Error(`OpenAI API error ${response.status}: ${err}`);
-		}
-
-		const data = (await response.json()) as { choices: Array<{ message: { content: string } }> };
-		return data.choices[0]?.message?.content ?? '';
+		const choice = data?.choices?.[0];
+		return { text: choice?.message?.content ?? '', stopReason: choice?.finish_reason };
 	}
 }

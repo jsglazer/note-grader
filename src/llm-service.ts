@@ -30,6 +30,8 @@ export interface CorrectionsResult {
 }
 
 export interface LLMService {
+	/** Provider name shown to the user and in appended headings. */
+	readonly label: string;
 	gradeNote(note: ParsedNote, pdfText?: string): Promise<GradeResult>;
 	generateNotes(note: ParsedNote, pdfText?: string): Promise<LLMAnalysis>;
 	generateCorrections(note: ParsedNote, pdfText?: string): Promise<CorrectionsResult>;
@@ -69,17 +71,4 @@ export function validateProviderConfig(settings: NoteGraderSettings): string | n
 			break;
 	}
 	return null;
-}
-
-export function providerLabel(settings: NoteGraderSettings): string {
-	switch (settings.llmProvider) {
-		case 'openai':
-			return 'OpenAI';
-		case 'openai-compatible':
-			return 'local LLM';
-		case 'gemini':
-			return 'Gemini';
-		default:
-			return 'Claude';
-	}
 }

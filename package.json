@@ -1,7 +1,7 @@
 {
 	"name": "note-grader",
-	"version": "1.0.6",
-	"description": "Obsidian plugin to grade Zotero-synced research notes with Claude",
+	"version": "1.0.7",
+	"description": "Obsidian plugin to grade research notes with Claude, Gemini, OpenAI, or a local LLM",
 	"main": "main.js",
 	"scripts": {
 		"dev": "node esbuild.config.mjs",
@@ -27,7 +27,6 @@
 		"@eslint/js": "^10.0.1",
 		"@eslint/json": "^2.1.1",
 		"@types/node": "^26.6.6",
-		"@types/pdf-parse": "^1.1.5",
 		"@vitest/coverage-v8": "^5.1.0",
 		"builtin-modules": "^5.5.0",
 		"esbuild": "0.28.2",
@@ -41,7 +40,6 @@
 		"vitest": "^5.1.0"
 	},
 	"dependencies": {
-		"@anthropic-ai/sdk": "^1.12.0",
-		"pdf-parse": "^2.4.5"
+		"@anthropic-ai/sdk": "^1.12.0"
 	}
 }

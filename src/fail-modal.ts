@@ -1,13 +1,13 @@
 import { App, Modal } from 'obsidian';
 import type { GradeResult } from './llm-service';
-import type { ZoteroService } from './zotero-service';
+import { renderSubscores } from './score-view';
 
 export class FailModal extends Modal {
+	/** @param openInZotero Omitted when the note has no Zotero item. */
 	constructor(
 		app: App,
 		private result: GradeResult,
-		private zoteroItemKey: string,
-		private zoteroService: ZoteroService,
+		private openInZotero?: () => void,
 	) {
 		super(app);
 	}
@@ -15,39 +15,23 @@ export class FailModal extends Modal {
 	onOpen(): void {
 		const { contentEl } = this;
 		contentEl.empty();
-
 		contentEl.addClass('note-grader-modal');
 
-		const scoreEl = contentEl.createEl('div', { cls: 'note-grader-score fail' });
-		scoreEl.createEl('span', {
+		contentEl.createDiv({ cls: 'note-grader-score fail' }).createSpan({
 			text: `Score: ${this.result.grade}/100`,
 			cls: 'note-grader-score-number',
 		});
+		contentEl.createEl('h2', { text: 'Do better!', cls: 'note-grader-fail-heading' });
+		contentEl.createEl('p', { text: this.result.feedback, cls: 'note-grader-feedback' });
+		renderSubscores(contentEl, this.result.scores);
 
-		contentEl.createEl('h2', {
-			text: 'Do better!',
-			cls: 'note-grader-fail-heading',
-		});
-
-		contentEl.createEl('p', {
-			text: this.result.feedback,
-			cls: 'note-grader-feedback',
-		});
-
-		const subEl = contentEl.createEl('div', { cls: 'note-grader-subscores' });
-		subEl.createEl('span', {
-			text: `Main idea: ${this.result.scores.main_idea}/25  |  Major points: ${this.result.scores.major_points}/25  |  Accuracy: ${this.result.scores.accuracy}/25  |  Depth: ${this.result.scores.depth}/25`,
-			cls: 'note-grader-subscores-text',
-		});
-
-		const btnRow = contentEl.createEl('div', { cls: 'note-grader-btn-row' });
-		const okBtn = btnRow.createEl('button', {
-			text: 'OK — open in Zotero',
+		const okBtn = contentEl.createDiv({ cls: 'note-grader-btn-row' }).createEl('button', {
+			text: this.openInZotero ? 'OK — open in Zotero' : 'OK',
 			cls: 'mod-cta',
 		});
-		okBtn.addEventListener('click', async () => {
+		okBtn.addEventListener('click', () => {
 			this.close();
-			await this.zoteroService.openInZotero(this.zoteroItemKey);
+			this.openInZotero?.();
 		});
 	}
 

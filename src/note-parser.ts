@@ -1,8 +1,9 @@
 import { App, TFile } from 'obsidian';
 
 export interface ParsedNote {
-	itemKey: string; // BBT citation key — used for BBT RPC calls
-	zoteroItemKey: string; // Raw Zotero item key — used for zotero:// URLs
+	file: TFile; // The graded note. AI output is appended here, whatever is active by then.
+	itemKey: string; // BBT citation key, used for BBT RPC calls. Empty when the note is not from Zotero.
+	zoteroItemKey: string; // Raw Zotero item key, used for zotero:// URLs
 	libraryId: string;
 	sections: Record<string, string>;
 	sectionNames: string[];
@@ -27,51 +28,79 @@ export class NoteParser {
 		sectionNames: string[],
 	): Promise<ParsedNote> {
 		const raw = await this.app.vault.read(file);
-		const frontmatter = this.app.metadataCache.getFileCache(file)?.frontmatter ?? {};
+		const frontmatter: Record<string, unknown> =
+			this.app.metadataCache.getFileCache(file)?.frontmatter ?? {};
 
-		const itemKey = String(frontmatter[zoteroKeyField] ?? '').trim();
-		if (!itemKey) {
-			throw new Error(
-				`Frontmatter field "${zoteroKeyField}" is missing or empty. Is this note synced from Zotero?`,
-			);
-		}
-		const zoteroItemKey = String(frontmatter['itemKey'] ?? frontmatter['$itemKey'] ?? '').trim();
-		const libraryId = String(frontmatter['libraryID'] ?? frontmatter['$libraryID'] ?? '').trim();
+		// Enhanced Notes dropped the `$` prefix in v1.0.5; accept both spellings.
+		const itemKey = scalar(frontmatter[zoteroKeyField]);
+		const zoteroItemKey = scalar(frontmatter['itemKey'] ?? frontmatter['$itemKey']);
+		const libraryId = scalar(frontmatter['libraryID'] ?? frontmatter['$libraryID']);
 
-		const body = this.stripFrontmatter(raw);
-		const sections = this.extractSections(body, sectionNames);
+		const body = stripFrontmatter(raw);
+		const sections = extractSections(body, sectionNames);
 
-		return { itemKey, zoteroItemKey, libraryId, sections, sectionNames, fullBody: body, raw };
-	}
-
-	private stripFrontmatter(raw: string): string {
-		if (!raw.startsWith('---')) return raw;
-		const end = raw.indexOf('\n---', 3);
-		if (end === -1) return raw;
-		return raw.slice(end + 4).trim();
-	}
-
-	private extractSections(body: string, sectionNames: string[]): Record<string, string> {
-		const result: Record<string, string> = {};
-
-		for (const section of sectionNames) {
-			const pattern = new RegExp(
-				`(?:^|\\n)#+\\s*${escapeRegex(section)}\\s*\\n([\\s\\S]*?)(?=\\n#+\\s|$)`,
-				'i',
-			);
-			const match = body.match(pattern);
-			if (match === null) {
-				throw new Error(
-					`Note is missing required section: ${section}. Please ensure all sections are present before review.`,
-				);
-			}
-			result[section] = match[1].trim();
-		}
-
-		return result;
+		return { file, itemKey, zoteroItemKey, libraryId, sections, sectionNames, fullBody: body, raw };
 	}
 }
 
-function escapeRegex(s: string): string {
-	return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function scalar(value: unknown): string {
+	return typeof value === 'string' || typeof value === 'number' ? String(value).trim() : '';
+}
+
+function stripFrontmatter(raw: string): string {
+	if (!raw.startsWith('---')) return raw;
+	const end = raw.indexOf('\n---', 3);
+	if (end === -1) return raw;
+	return raw.slice(end + 4).trim();
+}
+
+interface Heading {
+	line: number;
+	level: number;
+	text: string;
+}
+
+function findHeadings(lines: string[]): Heading[] {
+	const headings: Heading[] = [];
+	let fence = '';
+	lines.forEach((content, line) => {
+		const marker = content.match(/^\s*(`{3,}|~{3,})(.*)$/);
+		if (marker) {
+			if (!fence) {
+				fence = marker[1];
+			} else if (marker[1].startsWith(fence) && !marker[2].trim()) {
+				fence = '';
+			}
+			return;
+		}
+		if (fence) return;
+		// A space is required after the hashes, so a tag such as #Methodology is not a heading.
+		const match = content.match(/^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$/);
+		if (match) headings.push({ line, level: match[1].length, text: match[2].trim() });
+	});
+	return headings;
+}
+
+/** Each section runs to the next heading of the same or a higher level, so sub-headings stay in. */
+export function extractSections(body: string, sectionNames: string[]): Record<string, string> {
+	const lines = body.split(/\r?\n/);
+	const headings = findHeadings(lines);
+	const result: Record<string, string> = {};
+
+	for (const section of sectionNames) {
+		const start = headings.findIndex((h) => h.text.toLowerCase() === section.toLowerCase());
+		if (start === -1) {
+			throw new Error(
+				`Note is missing required section: ${section}. Please ensure all sections are present before review.`,
+			);
+		}
+		const { line, level } = headings[start];
+		const next = headings.slice(start + 1).find((h) => h.level <= level);
+		result[section] = lines
+			.slice(line + 1, next?.line)
+			.join('\n')
+			.trim();
+	}
+
+	return result;
 }

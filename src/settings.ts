@@ -30,6 +30,7 @@ export interface NoteGraderSettings {
 	// Grading
 	gradeThreshold: number;
 	gradingMode: GradingMode;
+	maxSourceTokens: number;
 
 	// PDF extraction
 	pdfScriptPath: string;
@@ -42,7 +43,7 @@ export interface NoteGraderSettings {
 
 	// Note structure
 	noteSections: string;
-	claudeNoteFormat: string;
+	claudeNoteFormat: string; // AI note template; blank = Summary plus every section
 }
 
 export function parseSections(settings: NoteGraderSettings): string[] {
@@ -66,10 +67,11 @@ export const DEFAULT_SETTINGS: NoteGraderSettings = {
 	openaiCompatibleModel: '',
 
 	geminiApiKey: '',
-	geminiModel: 'gemini-2.0-flash',
+	geminiModel: 'gemini-3.8-flash',
 
 	gradeThreshold: 75,
 	gradingMode: 'note-only',
+	maxSourceTokens: 100000,
 
 	pdfScriptPath: '',
 	useVenv: false,
@@ -78,8 +80,14 @@ export const DEFAULT_SETTINGS: NoteGraderSettings = {
 
 	zoteroKeyField: 'CitationKey',
 
-	noteSections: 'Core Claims, Methodology, Counter Arguments, General Notes, References',
-	claudeNoteFormat: `### Summary
+	// Matches the starter item template in Enhanced Notes.
+	noteSections:
+		'Persistent Notes, Core Claims, Methodology, Critiques, Questions, General Notes, References',
+	claudeNoteFormat: '',
+};
+
+// The template shipped before 1.0.7, when the setting had no effect.
+const OLD_DEFAULT_TEMPLATE = `### Summary
 {{summary}}
 
 ### Core Claims
@@ -95,8 +103,40 @@ export const DEFAULT_SETTINGS: NoteGraderSettings = {
 {{general_notes}}
 
 ### References
-{{references}}`,
-};
+{{references}}`;
+
+// Gemini models this plugin used to offer that Google has since shut down.
+const RETIRED_GEMINI_MODELS = ['gemini-2.0-flash', 'gemini-1.5-pro', 'gemini-1.5-flash'];
+
+/** Update saved settings from older versions in place. Returns true if anything changed. */
+export function migrateSettings(settings: NoteGraderSettings): boolean {
+	let changed = false;
+	if (settings.zoteroKeyField === '$itemKey') {
+		settings.zoteroKeyField = DEFAULT_SETTINGS.zoteroKeyField;
+		changed = true;
+	}
+	if (RETIRED_GEMINI_MODELS.includes(settings.geminiModel)) {
+		settings.geminiModel = DEFAULT_SETTINGS.geminiModel;
+		changed = true;
+	}
+	if (settings.claudeNoteFormat === OLD_DEFAULT_TEMPLATE) {
+		settings.claudeNoteFormat = '';
+		changed = true;
+	}
+	return changed;
+}
+
+/** True when requests to this URL would cross the network unencrypted. */
+export function isInsecureRemoteUrl(baseUrl: string): boolean {
+	let url: URL;
+	try {
+		url = new URL(baseUrl);
+	} catch {
+		return false;
+	}
+	const isLoopback = /^(localhost|.+\.localhost|127(\.\d+){3}|\[::1\])$/.test(url.hostname);
+	return url.protocol === 'http:' && !isLoopback;
+}
 
 async function pathExists(p: string): Promise<boolean> {
 	if (!p.trim()) return false;
@@ -119,17 +159,17 @@ function setIndicator(
 }
 
 function addDot(controlEl: HTMLElement): HTMLElement {
-	return controlEl.createEl('span', {
+	return controlEl.createSpan({
 		cls: 'note-grader-path-dot note-grader-dot-unchecked',
 		attr: { title: 'Waiting for input…' },
 	});
 }
 
 function debounce<T extends unknown[]>(fn: (...args: T) => void, ms: number): (...args: T) => void {
-	let timer: ReturnType<typeof setTimeout>;
+	let timer: number | undefined;
 	return (...args: T) => {
-		clearTimeout(timer);
-		timer = setTimeout(() => fn(...args), ms);
+		window.clearTimeout(timer);
+		timer = window.setTimeout(() => fn(...args), ms);
 	};
 }
 
@@ -145,15 +185,15 @@ export class NoteGraderSettingTab extends PluginSettingTab {
 		const { containerEl } = this;
 		containerEl.empty();
 
-		containerEl.createEl('h2', { text: 'Note Grader Settings' });
-
 		// ── Provider selection ────────────────────────────────────────────
 
-		containerEl.createEl('h3', { text: 'AI Provider' });
+		new Setting(containerEl).setName('AI Provider').setHeading();
 
 		new Setting(containerEl)
 			.setName('Provider')
-			.setDesc('Which AI service to use for grading and analysis.')
+			.setDesc(
+				"Which AI service to use for grading and analysis. Your note sections, and the source text when one is used, are sent to this service. API keys are stored unencrypted in this plugin's data.json.",
+			)
 			.addDropdown((drop) =>
 				drop
 					.addOption('anthropic', 'Claude (Anthropic)')
@@ -170,7 +210,7 @@ export class NoteGraderSettingTab extends PluginSettingTab {
 
 		// ── Anthropic settings ────────────────────────────────────────────
 
-		const anthropicHeader = containerEl.createEl('h3', { text: 'Anthropic' });
+		const anthropicHeader = new Setting(containerEl).setName('Anthropic').setHeading().settingEl;
 
 		const anthropicKey = new Setting(containerEl)
 			.setName('Anthropic API key')
@@ -203,7 +243,7 @@ export class NoteGraderSettingTab extends PluginSettingTab {
 
 		// ── OpenAI settings ───────────────────────────────────────────────
 
-		const openaiHeader = containerEl.createEl('h3', { text: 'OpenAI' });
+		const openaiHeader = new Setting(containerEl).setName('OpenAI').setHeading().settingEl;
 
 		const openaiKey = new Setting(containerEl)
 			.setName('OpenAI API key')
@@ -237,7 +277,9 @@ export class NoteGraderSettingTab extends PluginSettingTab {
 
 		// ── OpenAI-compatible settings ────────────────────────────────────
 
-		const compatHeader = containerEl.createEl('h3', { text: 'OpenAI-compatible (local LLM)' });
+		const compatHeader = new Setting(containerEl)
+			.setName('OpenAI-compatible (local LLM)')
+			.setHeading().settingEl;
 
 		const compatUrl = new Setting(containerEl)
 			.setName('Base URL')
@@ -250,9 +292,18 @@ export class NoteGraderSettingTab extends PluginSettingTab {
 					.setValue(this.plugin.settings.openaiCompatibleBaseUrl)
 					.onChange(async (value) => {
 						this.plugin.settings.openaiCompatibleBaseUrl = value.trim();
+						updateUrlWarning();
 						await this.plugin.saveSettings();
 					}),
 			);
+		const urlWarning = compatUrl.infoEl.createDiv({
+			cls: 'note-grader-url-warning',
+			text: 'This address is not encrypted: your API key, notes, and source text can be read by others on the network. Use https, or a server on this computer.',
+		});
+		const updateUrlWarning = (): void => {
+			urlWarning.toggle(isInsecureRemoteUrl(this.plugin.settings.openaiCompatibleBaseUrl));
+		};
+		updateUrlWarning();
 
 		const compatKey = new Setting(containerEl)
 			.setName('API key (optional)')
@@ -283,7 +334,7 @@ export class NoteGraderSettingTab extends PluginSettingTab {
 
 		// ── Gemini settings ───────────────────────────────────────────────
 
-		const geminiHeader = containerEl.createEl('h3', { text: 'Google Gemini' });
+		const geminiHeader = new Setting(containerEl).setName('Google Gemini').setHeading().settingEl;
 
 		const geminiKey = new Setting(containerEl)
 			.setName('Gemini API key')
@@ -304,9 +355,9 @@ export class NoteGraderSettingTab extends PluginSettingTab {
 			.setDesc('Which Gemini model to use.')
 			.addDropdown((drop) =>
 				drop
-					.addOption('gemini-2.0-flash', 'Gemini 2.0 Flash')
-					.addOption('gemini-1.5-pro', 'Gemini 1.5 Pro')
-					.addOption('gemini-1.5-flash', 'Gemini 1.5 Flash')
+					.addOption('gemini-3.8-flash', 'Gemini 3.8 Flash')
+					.addOption('gemini-3.5-flash-lite', 'Gemini 3.5 Flash-Lite')
+					.addOption('gemini-4-carbon', 'Gemini 4 Carbon')
 					.setValue(this.plugin.settings.geminiModel)
 					.onChange(async (value) => {
 						this.plugin.settings.geminiModel = value;
@@ -337,7 +388,7 @@ export class NoteGraderSettingTab extends PluginSettingTab {
 
 		// ── Grading ───────────────────────────────────────────────────────
 
-		containerEl.createEl('h3', { text: 'Grading' });
+		new Setting(containerEl).setName('Grading').setHeading();
 
 		new Setting(containerEl)
 			.setName('Grade threshold')
@@ -346,7 +397,6 @@ export class NoteGraderSettingTab extends PluginSettingTab {
 				slider
 					.setLimits(0, 100, 1)
 					.setValue(this.plugin.settings.gradeThreshold)
-					.setDynamicTooltip()
 					.onChange(async (value) => {
 						this.plugin.settings.gradeThreshold = value;
 						await this.plugin.saveSettings();
@@ -355,7 +405,9 @@ export class NoteGraderSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName('Grading mode')
-			.setDesc('Note-only uses your notes text only. PDF-assisted also reads the source PDF.')
+			.setDesc(
+				'Note-only uses your notes text only. PDF-assisted also reads the source PDF from Zotero, and asks for a URL or file if it cannot. Notes with no citation key ask for a source in either mode.',
+			)
 			.addDropdown((drop) =>
 				drop
 					.addOption('note-only', 'Note-only')
@@ -367,23 +419,39 @@ export class NoteGraderSettingTab extends PluginSettingTab {
 					}),
 			);
 
+		new Setting(containerEl)
+			.setName('Maximum source length')
+			.setDesc(
+				'In tokens (about 4 characters each). Longer sources are cut to this length, with a notice. Lower it to reduce cost, or for models with a small context window.',
+			)
+			.addText((text) => {
+				text.inputEl.type = 'number';
+				text.inputEl.min = '1000';
+				text.setValue(String(this.plugin.settings.maxSourceTokens)).onChange(async (value) => {
+					const tokens = Math.floor(Number(value));
+					if (!(tokens >= 1000)) return;
+					this.plugin.settings.maxSourceTokens = tokens;
+					await this.plugin.saveSettings();
+				});
+			});
+
 		// ── PDF extraction ────────────────────────────────────────────────
 
-		containerEl.createEl('h3', { text: 'PDF extraction' });
+		new Setting(containerEl).setName('PDF extraction').setHeading();
 
-		let scriptDot: HTMLElement;
+		const showScriptStatus = async (val: string): Promise<void> => {
+			const exists = await pathExists(val);
+			setIndicator(
+				scriptDot,
+				val ? (exists ? 'valid' : 'invalid') : 'unchecked',
+				val ? (exists ? 'Script found ✓' : 'File not found ✗') : 'No path entered',
+			);
+		};
 		const scriptSetting = new Setting(containerEl)
 			.setName('PDF extraction script path')
-			.setDesc('Absolute path to pdf_to_markdown.py. Required for PDF-assisted mode.')
+			.setDesc('Absolute path to pdf_to_markdown.py. Only used for scanned PDFs.')
 			.addText((text) => {
-				const checkScript = debounce(async (val: string) => {
-					const exists = await pathExists(val);
-					setIndicator(
-						scriptDot,
-						val ? (exists ? 'valid' : 'invalid') : 'unchecked',
-						val ? (exists ? 'Script found ✓' : 'File not found ✗') : 'No path entered',
-					);
-				}, 500);
+				const checkScript = debounce((val: string) => void showScriptStatus(val), 500);
 
 				text
 					.setPlaceholder('/Users/you/Dev/pdf_to_markdown.py')
@@ -395,18 +463,10 @@ export class NoteGraderSettingTab extends PluginSettingTab {
 					});
 			});
 
-		scriptDot = addDot(scriptSetting.controlEl);
-		if (this.plugin.settings.pdfScriptPath) {
-			pathExists(this.plugin.settings.pdfScriptPath).then((exists) =>
-				setIndicator(
-					scriptDot,
-					exists ? 'valid' : 'invalid',
-					exists ? 'Script found ✓' : 'File not found ✗',
-				),
-			);
-		}
+		const scriptDot = addDot(scriptSetting.controlEl);
+		void showScriptStatus(this.plugin.settings.pdfScriptPath);
 
-		const venvToggle = new Setting(containerEl)
+		new Setting(containerEl)
 			.setName('Use Python virtual environment')
 			.setDesc("Use a venv's Python instead of the system python3.")
 			.addToggle((toggle) =>
@@ -416,24 +476,23 @@ export class NoteGraderSettingTab extends PluginSettingTab {
 					venvPathSetting.settingEl.style.display = value ? '' : 'none';
 				}),
 			);
-		void venvToggle;
 
-		let venvDot: HTMLElement;
+		const showVenvStatus = async (val: string): Promise<void> => {
+			const python = val ? join(val, 'bin', 'python3') : '';
+			const exists = await pathExists(python);
+			setIndicator(
+				venvDot,
+				val ? (exists ? 'valid' : 'invalid') : 'unchecked',
+				val ? (exists ? `${python} found ✓` : `${python} not found ✗`) : 'No path entered',
+			);
+		};
 		const venvPathSetting = new Setting(containerEl)
 			.setName('venv path')
 			.setDesc(
 				'Root of the virtual environment, e.g. /Users/you/Dev/.venv. Checks that <venv>/bin/python3 exists.',
 			)
 			.addText((text) => {
-				const checkVenv = debounce(async (val: string) => {
-					const python = val ? join(val, 'bin', 'python3') : '';
-					const exists = await pathExists(python);
-					setIndicator(
-						venvDot,
-						val ? (exists ? 'valid' : 'invalid') : 'unchecked',
-						val ? (exists ? `${python} found ✓` : `${python} not found ✗`) : 'No path entered',
-					);
-				}, 500);
+				const checkVenv = debounce((val: string) => void showVenvStatus(val), 500);
 
 				text
 					.setPlaceholder('/Users/you/Dev/.venv')
@@ -445,18 +504,9 @@ export class NoteGraderSettingTab extends PluginSettingTab {
 					});
 			});
 
-		venvDot = addDot(venvPathSetting.controlEl);
+		const venvDot = addDot(venvPathSetting.controlEl);
 		venvPathSetting.settingEl.style.display = this.plugin.settings.useVenv ? '' : 'none';
-		if (this.plugin.settings.useVenv && this.plugin.settings.venvPath) {
-			const python = join(this.plugin.settings.venvPath, 'bin', 'python3');
-			pathExists(python).then((exists) =>
-				setIndicator(
-					venvDot,
-					exists ? 'valid' : 'invalid',
-					exists ? `${python} found ✓` : `${python} not found ✗`,
-				),
-			);
-		}
+		void showVenvStatus(this.plugin.settings.venvPath);
 
 		new Setting(containerEl)
 			.setName('Use OCR')
@@ -470,16 +520,16 @@ export class NoteGraderSettingTab extends PluginSettingTab {
 
 		// ── Zotero ────────────────────────────────────────────────────────
 
-		containerEl.createEl('h3', { text: 'Zotero' });
+		new Setting(containerEl).setName('Zotero').setHeading();
 
 		new Setting(containerEl)
 			.setName('Zotero citation key field')
 			.setDesc(
-				'Frontmatter field holding the BBT citation key (written by better-notes as CitationKey). Used to look up PDFs and open items in Zotero.',
+				'Frontmatter field holding the BBT citation key (written by Enhanced Notes as CitationKey). Used to look up PDFs and open items in Zotero.',
 			)
 			.addText((text) =>
 				text
-					.setPlaceholder('$itemKey')
+					.setPlaceholder('CitationKey')
 					.setValue(this.plugin.settings.zoteroKeyField)
 					.onChange(async (value) => {
 						this.plugin.settings.zoteroKeyField = value.trim();
@@ -489,7 +539,7 @@ export class NoteGraderSettingTab extends PluginSettingTab {
 
 		// ── Note sections ─────────────────────────────────────────────────
 
-		containerEl.createEl('h3', { text: 'Note sections' });
+		new Setting(containerEl).setName('Note sections').setHeading();
 
 		new Setting(containerEl)
 			.setName('Note sections')
@@ -503,18 +553,18 @@ export class NoteGraderSettingTab extends PluginSettingTab {
 					})
 					.then((a) => {
 						a.inputEl.rows = 3;
-						a.inputEl.style.width = '100%';
+						a.inputEl.addClass('note-grader-textarea');
 					}),
 			);
 
 		// ── AI Notes format ───────────────────────────────────────────────
 
-		containerEl.createEl('h3', { text: 'AI Notes format' });
+		new Setting(containerEl).setName('AI Notes format').setHeading();
 
 		new Setting(containerEl)
 			.setName('AI note template')
 			.setDesc(
-				'Template for the # Claude Notes section. Placeholders are generated from your section names (e.g. Core Claims → {{core_claims}}).',
+				'Layout of the AI Notes section. Leave blank for a summary followed by every section. Placeholders: {{summary}}, {{grade}}, and one per section name (e.g. Core Claims → {{core_claims}}). Sections without a placeholder are left out.',
 			)
 			.addTextArea((area) =>
 				area
@@ -525,8 +575,7 @@ export class NoteGraderSettingTab extends PluginSettingTab {
 					})
 					.then((a) => {
 						a.inputEl.rows = 12;
-						a.inputEl.style.width = '100%';
-						a.inputEl.style.fontFamily = 'monospace';
+						a.inputEl.addClass('note-grader-textarea', 'note-grader-monospace');
 					}),
 			);
 	}

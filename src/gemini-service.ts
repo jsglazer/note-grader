@@ -1,55 +1,36 @@
 import type { NoteGraderSettings } from './settings';
-import type { ParsedNote } from './note-parser';
-import type { GradeResult, LLMAnalysis, CorrectionsResult } from './llm-service';
-import {
-	buildGradingPrompt,
-	buildAnalysisPrompt,
-	buildCorrectionsPrompt,
-	parseGradeResult,
-	parseAnalysis,
-	parseCorrections,
-} from './llm-prompts';
+import { BaseLLMService, postJson, type LLMReply, type LLMRequest } from './base-llm-service';
 
-export class GeminiService {
-	constructor(private settings: NoteGraderSettings) {}
+interface GeminiResponse {
+	candidates?: Array<{
+		content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+		finishReason?: string;
+	}>;
+	promptFeedback?: { blockReason?: string };
+}
 
-	async gradeNote(note: ParsedNote, pdfText?: string): Promise<GradeResult> {
-		const raw = await this.call(buildGradingPrompt(note, pdfText));
-		return parseGradeResult(raw);
+export class GeminiService extends BaseLLMService {
+	constructor(private settings: NoteGraderSettings) {
+		super('Gemini');
 	}
 
-	async generateNotes(note: ParsedNote, pdfText?: string): Promise<LLMAnalysis> {
-		const raw = await this.call(buildAnalysisPrompt(note, pdfText));
-		return parseAnalysis(raw, note.sectionNames);
-	}
+	protected async send({ prompt, maxTokens, signal }: LLMRequest): Promise<LLMReply> {
+		const model = encodeURIComponent(this.settings.geminiModel);
+		const data = (await postJson(
+			this.label,
+			`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+			{ 'x-goog-api-key': this.settings.geminiApiKey },
+			{
+				contents: [{ role: 'user', parts: [{ text: prompt.context + prompt.instructions }] }],
+				generationConfig: { maxOutputTokens: maxTokens },
+			},
+			signal,
+		)) as GeminiResponse | null;
 
-	async generateCorrections(note: ParsedNote, pdfText?: string): Promise<CorrectionsResult> {
-		const raw = await this.call(buildCorrectionsPrompt(note, pdfText));
-		return parseCorrections(raw);
-	}
-
-	private async call(prompt: string): Promise<string> {
-		const model = this.settings.geminiModel;
-		const key = this.settings.geminiApiKey;
-		const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`;
-
-		const response = await fetch(url, {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({
-				contents: [{ parts: [{ text: prompt }] }],
-				generationConfig: { maxOutputTokens: 2048 },
-			}),
-		});
-
-		if (!response.ok) {
-			const err = await response.text();
-			throw new Error(`Gemini API error ${response.status}: ${err}`);
-		}
-
-		const data = (await response.json()) as {
-			candidates: Array<{ content: { parts: Array<{ text: string }> } }>;
-		};
-		return data.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
+		const candidate = data?.candidates?.[0];
+		const text = (candidate?.content?.parts ?? [])
+			.map((p) => (p.thought ? '' : (p.text ?? '')))
+			.join('');
+		return { text, stopReason: candidate?.finishReason ?? data?.promptFeedback?.blockReason };
 	}
 }

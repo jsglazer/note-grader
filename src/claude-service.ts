@@ -1,51 +1,41 @@
 import Anthropic from '@anthropic-ai/sdk';
 import type { NoteGraderSettings } from './settings';
-import type { ParsedNote } from './note-parser';
-import type { GradeResult, LLMAnalysis, CorrectionsResult } from './llm-service';
-import {
-	buildGradingPrompt,
-	buildAnalysisPrompt,
-	buildCorrectionsPrompt,
-	parseGradeResult,
-	parseAnalysis,
-	parseCorrections,
-} from './llm-prompts';
+import { BaseLLMService, apiError, type LLMReply, type LLMRequest } from './base-llm-service';
 
-export class ClaudeService {
+export class ClaudeService extends BaseLLMService {
 	private client: Anthropic;
 
 	constructor(private settings: NoteGraderSettings) {
+		super('Claude');
 		this.client = new Anthropic({
 			apiKey: settings.anthropicApiKey,
 			dangerouslyAllowBrowser: true,
 		});
 	}
 
-	async gradeNote(note: ParsedNote, pdfText?: string): Promise<GradeResult> {
-		const raw = await this.call(buildGradingPrompt(note, pdfText));
-		return parseGradeResult(raw);
-	}
+	protected async send({ prompt, hasSource, maxTokens, signal }: LLMRequest): Promise<LLMReply> {
+		const context: Anthropic.TextBlockParam = { type: 'text', text: prompt.context };
+		// AI Notes and AI Review resend the same paper, so let them read it from the cache.
+		if (hasSource) context.cache_control = { type: 'ephemeral' };
 
-	async generateNotes(note: ParsedNote, pdfText?: string): Promise<LLMAnalysis> {
-		const raw = await this.call(buildAnalysisPrompt(note, pdfText));
-		return parseAnalysis(raw, note.sectionNames);
-	}
-
-	async generateCorrections(note: ParsedNote, pdfText?: string): Promise<CorrectionsResult> {
-		const raw = await this.call(buildCorrectionsPrompt(note, pdfText));
-		return parseCorrections(raw);
-	}
-
-	private async call(prompt: string): Promise<string> {
-		const message = await this.client.messages.create({
-			model: this.settings.claudeModel,
-			max_tokens: 2048,
-			messages: [{ role: 'user', content: prompt }],
-		});
-		const block = message.content[0];
-		if (block.type !== 'text') {
-			throw new Error('Unexpected response type from Claude.');
+		try {
+			const message = await this.client.messages.create(
+				{
+					model: this.settings.claudeModel,
+					max_tokens: maxTokens,
+					messages: [
+						{ role: 'user', content: [context, { type: 'text', text: prompt.instructions }] },
+					],
+				},
+				{ signal },
+			);
+			const text = message.content.map((b) => (b.type === 'text' ? b.text : '')).join('');
+			return { text, stopReason: message.stop_reason };
+		} catch (e) {
+			if (e instanceof Anthropic.APIError && typeof e.status === 'number') {
+				throw apiError(this.label, e.status, e.message);
+			}
+			throw e;
 		}
-		return block.text;
 	}
 }
